@@ -17,6 +17,12 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
 static void on_write_done(uv_write_t *req, int status);
 static void on_close_done(uv_handle_t *handle);
 static void on_connect_done(uv_connect_t *req, int status);
+static void alloc_udp_buffer(uv_handle_t *handle, size_t suggested_size,
+                             uv_buf_t *buf);
+static void on_udp_recv(uv_udp_t *handle, ssize_t nread, const uv_buf_t *buf,
+                        const struct sockaddr *addr, unsigned flags);
+static void on_udp_send_done(uv_udp_send_t *req, int status);
+static void on_udp_close_done(uv_handle_t *handle);
 
 /* -------------------------------------------------------------------------
  * Internal connect request (stack-allocated per uvsock_client_connect call)
@@ -195,6 +201,119 @@ uvsock_client_close(uvsock_client_t *client, uvsock_close_cb cb)
 }
 
 /* -------------------------------------------------------------------------
+ * UDP API
+ * ---------------------------------------------------------------------- */
+
+int
+uvsock_udp_init(uvsock_udp_t *udp, uv_loop_t *loop)
+{
+    if (!udp) return UV_EINVAL;
+    if (!loop) loop = uv_default_loop();
+
+    memset(udp, 0, sizeof(*udp));
+    udp->loop = loop;
+    int err = uv_udp_init(loop, &udp->handle);
+    if (err == 0) {
+        udp->handle.data = udp;
+    }
+    return err;
+}
+
+int
+uvsock_udp_bind(uvsock_udp_t *udp, const char *host, uint16_t port)
+{
+    struct sockaddr_storage addr;
+    int err;
+
+    if (!udp) return UV_EINVAL;
+
+    err = uv_ip4_addr(host && *host ? host : "0.0.0.0", port,
+                      (struct sockaddr_in *)&addr);
+    if (err != 0) {
+        err = uv_ip6_addr(host && *host ? host : "::", port,
+                          (struct sockaddr_in6 *)&addr);
+        if (err != 0) return err;
+    }
+
+    return uv_udp_bind(&udp->handle, (const struct sockaddr *)&addr,
+                       UV_UDP_REUSEADDR);
+}
+
+int
+uvsock_udp_set_broadcast(uvsock_udp_t *udp, bool enable)
+{
+    if (!udp) return UV_EINVAL;
+    return uv_udp_set_broadcast(&udp->handle, enable ? 1 : 0);
+}
+
+int
+uvsock_udp_recv_start(uvsock_udp_t *udp, uvsock_udp_recv_cb cb)
+{
+    if (!udp || !cb) return UV_EINVAL;
+    udp->on_recv     = cb;
+    udp->handle.data = udp;
+    return uv_udp_recv_start(&udp->handle, alloc_udp_buffer, on_udp_recv);
+}
+
+int
+uvsock_udp_recv_stop(uvsock_udp_t *udp)
+{
+    if (!udp) return UV_EINVAL;
+    return uv_udp_recv_stop(&udp->handle);
+}
+
+int
+uvsock_udp_send(uvsock_udp_t *udp, const char *host, uint16_t port,
+                const char *data, size_t length, uvsock_udp_send_cb cb)
+{
+    struct sockaddr_storage addr;
+    uvsock_udp_send_t *sr;
+    char *buf_copy;
+    int err;
+
+    if (!udp || !host || !data || length == 0) return UV_EINVAL;
+
+    err = uv_ip4_addr(host, port, (struct sockaddr_in *)&addr);
+    if (err != 0) {
+        err = uv_ip6_addr(host, port, (struct sockaddr_in6 *)&addr);
+        if (err != 0) return err;
+    }
+
+    sr = (uvsock_udp_send_t *)malloc(sizeof(*sr));
+    if (!sr) return UV_ENOMEM;
+
+    buf_copy = (char *)malloc(length);
+    if (!buf_copy) {
+        free(sr);
+        return UV_ENOMEM;
+    }
+    memcpy(buf_copy, data, length);
+
+    sr->buf      = uv_buf_init(buf_copy, (unsigned int)length);
+    sr->udp      = udp;
+    sr->on_send  = cb;
+    sr->req.data = sr;
+
+    err = uv_udp_send(&sr->req, &udp->handle, &sr->buf, 1,
+                      (const struct sockaddr *)&addr, on_udp_send_done);
+    if (err != 0) {
+        free(buf_copy);
+        free(sr);
+    }
+    return err;
+}
+
+void
+uvsock_udp_close(uvsock_udp_t *udp, uvsock_udp_close_cb cb)
+{
+    if (!udp) return;
+    udp->on_close    = cb;
+    udp->handle.data = udp;
+    if (!uv_is_closing((uv_handle_t *)&udp->handle))
+        uv_close((uv_handle_t *)&udp->handle, on_udp_close_done);
+}
+
+/* -------------------------------------------------------------------------
  * Event-loop helpers
  * ---------------------------------------------------------------------- */
 
@@ -323,4 +442,50 @@ on_connect_done(uv_connect_t *req, int status)
     free(cr);
 
     if (cb) cb(client, status);
+}
+
+static void
+alloc_udp_buffer(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf)
+{
+    (void)handle;
+    buf->base = (char *)malloc(suggested_size);
+    buf->len  = buf->base ? (unsigned int)suggested_size : 0;
+}
+
+static void
+on_udp_recv(uv_udp_t *handle, ssize_t nread, const uv_buf_t *buf,
+            const struct sockaddr *addr, unsigned flags)
+{
+    (void)flags;
+    uvsock_udp_t *udp = (uvsock_udp_t *)handle->data;
+
+    if (nread > 0 && udp && udp->on_recv) {
+        udp->on_recv(udp, buf->base, nread, addr);
+    } else if (nread < 0 && udp && udp->on_recv) {
+        udp->on_recv(udp, NULL, nread, addr);
+    }
+
+    if (buf->base)
+        free(buf->base);
+}
+
+static void
+on_udp_send_done(uv_udp_send_t *req, int status)
+{
+    uvsock_udp_send_t *sr = (uvsock_udp_send_t *)req->data;
+
+    if (sr->on_send)
+        sr->on_send(sr->udp, status);
+
+    free(sr->buf.base);
+    free(sr);
+}
+
+static void
+on_udp_close_done(uv_handle_t *handle)
+{
+    uvsock_udp_t *udp = (uvsock_udp_t *)handle->data;
+
+    if (udp && udp->on_close)
+        udp->on_close(udp);
 }

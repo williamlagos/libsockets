@@ -20,9 +20,11 @@ extern "C" {
  * Forward declarations
  * ---------------------------------------------------------------------- */
 
-typedef struct uvsock_server_s  uvsock_server_t;
-typedef struct uvsock_client_s  uvsock_client_t;
-typedef struct uvsock_write_s   uvsock_write_t;
+typedef struct uvsock_server_s   uvsock_server_t;
+typedef struct uvsock_client_s   uvsock_client_t;
+typedef struct uvsock_write_s    uvsock_write_t;
+typedef struct uvsock_udp_s      uvsock_udp_t;
+typedef struct uvsock_udp_send_s uvsock_udp_send_t;
 
 /* -------------------------------------------------------------------------
  * Callback types
@@ -73,6 +75,31 @@ typedef void (*uvsock_write_cb)(uvsock_client_t *client, int status);
  */
 typedef void (*uvsock_close_cb)(uvsock_client_t *client);
 
+/**
+ * Called when a UDP datagram arrives.
+ * @param udp     Receiving UDP handle.
+ * @param data    Pointer to received payload (NULL on error/empty).
+ * @param length  Number of bytes received (negative on error).
+ * @param addr    Remote sender address (may be NULL).
+ */
+typedef void (*uvsock_udp_recv_cb)(uvsock_udp_t *udp,
+                                   const char *data,
+                                   ssize_t length,
+                                   const struct sockaddr *addr);
+
+/**
+ * Called after a UDP send operation completes.
+ * @param udp     Sending UDP handle.
+ * @param status  0 on success, libuv error code on failure.
+ */
+typedef void (*uvsock_udp_send_cb)(uvsock_udp_t *udp, int status);
+
+/**
+ * Called when a UDP handle is fully closed.
+ * @param udp     The now-closed UDP handle.
+ */
+typedef void (*uvsock_udp_close_cb)(uvsock_udp_t *udp);
+
 /* -------------------------------------------------------------------------
  * uvsock_server_t  —  TCP listening server
  * ---------------------------------------------------------------------- */
@@ -105,6 +132,25 @@ struct uvsock_write_s {
     uv_buf_t          buf;           /**< Buffer sent. */
     uvsock_client_t  *client;        /**< Owning client. */
     uvsock_write_cb   on_write;      /**< Completion callback. */
+};
+
+/* -------------------------------------------------------------------------
+ * uvsock_udp_t  —  Async UDP socket (IPv4 / IPv6 datagrams)
+ * ---------------------------------------------------------------------- */
+
+struct uvsock_udp_s {
+    uv_udp_t            handle;      /**< libuv UDP handle. */
+    uv_loop_t          *loop;        /**< Event loop. */
+    uvsock_udp_recv_cb  on_recv;     /**< Datagram-received callback. */
+    uvsock_udp_close_cb on_close;    /**< Close-complete callback. */
+    void               *data;        /**< User-supplied context pointer. */
+};
+
+struct uvsock_udp_send_s {
+    uv_udp_send_t       req;         /**< libuv UDP send request. */
+    uv_buf_t            buf;         /**< Buffer sent. */
+    uvsock_udp_t       *udp;         /**< Owning UDP handle. */
+    uvsock_udp_send_cb  on_send;     /**< Completion callback. */
 };
 
 /* -------------------------------------------------------------------------
@@ -210,6 +256,77 @@ int uvsock_write(uvsock_client_t *client, const char *data, size_t length,
  * @param cb      Called when the handle is fully closed (may be NULL).
  */
 void uvsock_client_close(uvsock_client_t *client, uvsock_close_cb cb);
+
+/* -------------------------------------------------------------------------
+ * UDP API
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Initialise a UDP handle on the given event loop.
+ *
+ * @param udp   Pre-allocated UDP struct to initialise.
+ * @param loop  Event loop to attach to (NULL -> default loop).
+ * @return 0 on success, libuv error code on failure.
+ */
+int uvsock_udp_init(uvsock_udp_t *udp, uv_loop_t *loop);
+
+/**
+ * Bind a UDP handle to a local address and port.
+ *
+ * @param udp   Initialised UDP handle.
+ * @param host  Local IP string; NULL or "" binds to all interfaces (0.0.0.0).
+ * @param port  Port number (host byte order; 0 for ephemeral).
+ * @return 0 on success, libuv error code on failure.
+ */
+int uvsock_udp_bind(uvsock_udp_t *udp, const char *host, uint16_t port);
+
+/**
+ * Enable or disable UDP broadcast on the handle.
+ *
+ * @param udp     UDP handle.
+ * @param enable  true to enable broadcast, false to disable.
+ * @return 0 on success, libuv error code on failure.
+ */
+int uvsock_udp_set_broadcast(uvsock_udp_t *udp, bool enable);
+
+/**
+ * Begin receiving datagrams on a bound UDP handle.
+ *
+ * @param udp  Bound UDP handle.
+ * @param cb   Callback invoked when a datagram arrives.
+ * @return 0 on success, libuv error code on failure.
+ */
+int uvsock_udp_recv_start(uvsock_udp_t *udp, uvsock_udp_recv_cb cb);
+
+/**
+ * Stop receiving datagrams on a UDP handle.
+ *
+ * @param udp  Receiving UDP handle.
+ * @return 0 on success, libuv error code on failure.
+ */
+int uvsock_udp_recv_stop(uvsock_udp_t *udp);
+
+/**
+ * Send a UDP datagram to a remote host and port.
+ *
+ * @param udp     Initialised UDP handle.
+ * @param host    Destination IPv4 or IPv6 address string.
+ * @param port    Destination port (host byte order).
+ * @param data    Payload buffer to send.
+ * @param length  Number of bytes to send.
+ * @param cb      Completion callback (may be NULL).
+ * @return 0 on success, libuv error code on failure.
+ */
+int uvsock_udp_send(uvsock_udp_t *udp, const char *host, uint16_t port,
+                    const char *data, size_t length, uvsock_udp_send_cb cb);
+
+/**
+ * Close a UDP handle and release libuv resources.
+ *
+ * @param udp  UDP handle to close.
+ * @param cb   Called when the handle is fully closed (may be NULL).
+ */
+void uvsock_udp_close(uvsock_udp_t *udp, uvsock_udp_close_cb cb);
 
 /* -------------------------------------------------------------------------
  * Event-loop helpers
